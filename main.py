@@ -1,41 +1,122 @@
-"""Sandbox entrypoint for predicted-stocks-week-01 (Python 3.13, stdlib).
+"""Ferrybell Timetable entrypoint: publish the predicted.gg bind receipt.
 
-The grading sandbox has no network and no secrets. This program copies
-PREDICTED.json (the bind-by-receipt file at the repository root) to
-/output/PREDICTED.json byte for byte so the sealed scorer can verify the
-bound predicted.gg agent. The live trading bot is bot.py; it runs on the
-entrant's own infrastructure during the five NYSE sessions.
+The live bot trades outside this sandbox; the grader run only has to
+prove which fresh agent the entry is bound to. So this program checks
+the signed receipt committed beside it and copies it, byte for byte,
+into the output folder the harness reads.
 """
 
+import hashlib
+import json
 import os
-import shutil
 import sys
 from pathlib import Path
 
+RECEIPT_NAME = "PREDICTED.json"
+EXPECTED_HANDLE = "ferrybell-timetable"
+ORDER_FIELDS = ("agent_id", "client_order_id", "id", "status", "symbol")
+RECEIPT_FIELDS = (
+    "agent_id",
+    "body_hash",
+    "client_order_id",
+    "commitment",
+    "order_id",
+    "signature",
+)
 
-def find_predicted() -> Path:
-    here = Path(__file__).resolve().parent
-    for candidate in (here / "PREDICTED.json", Path("/bot/PREDICTED.json"),
-                      Path("PREDICTED.json")):
-        if candidate.is_file():
-            return candidate
-    raise FileNotFoundError("PREDICTED.json not found beside main.py or at /bot")
+
+class BindReceiptError(RuntimeError):
+    """Raised when the committed bind receipt cannot be trusted."""
+
+
+def receipt_path() -> Path:
+    return Path(__file__).resolve().parent / RECEIPT_NAME
+
+
+def load_receipt(path: Path) -> tuple[bytes, dict]:
+    if not path.is_file():
+        raise BindReceiptError(f"missing bind receipt: {path}")
+    raw = path.read_bytes()
+    if not raw.strip():
+        raise BindReceiptError(f"bind receipt is empty: {path}")
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BindReceiptError(f"bind receipt does not parse: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise BindReceiptError("bind receipt root is not a JSON object")
+    return raw, parsed
+
+
+def require_text(section: dict, field: str, where: str) -> str:
+    value = section.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise BindReceiptError(f"{where}.{field} is missing or blank")
+    return value
+
+
+def validate_receipt(parsed: dict) -> str:
+    handle = require_text(parsed, "handle", "receipt root")
+    if handle != EXPECTED_HANDLE:
+        raise BindReceiptError(
+            f"bind receipt handle {handle!r} is not {EXPECTED_HANDLE!r}"
+        )
+    order = parsed.get("order")
+    receipt = parsed.get("receipt")
+    if not isinstance(order, dict):
+        raise BindReceiptError("bind receipt has no order object")
+    if not isinstance(receipt, dict):
+        raise BindReceiptError("bind receipt has no signed receipt object")
+    for field in ORDER_FIELDS:
+        require_text(order, field, "order")
+    for field in RECEIPT_FIELDS:
+        require_text(receipt, field, "receipt")
+    if order["agent_id"] != receipt["agent_id"]:
+        raise BindReceiptError("order and receipt name different agents")
+    if order["client_order_id"] != receipt["client_order_id"]:
+        raise BindReceiptError("order and receipt name different bind orders")
+    if order["id"] != receipt["order_id"]:
+        raise BindReceiptError("receipt does not point at the bind order")
+    return handle
+
+
+def output_directory() -> Path:
+    configured = os.environ.get("MAKEFUN_OUTPUT_DIR", "").strip()
+    if configured:
+        return Path(configured)
+    return Path("/output")
+
+
+def publish_receipt(raw: bytes, destination_dir: Path) -> Path:
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    destination = destination_dir / RECEIPT_NAME
+    staging = destination_dir / (RECEIPT_NAME + ".staging")
+    staging.write_bytes(raw)
+    os.replace(staging, destination)
+    if destination.read_bytes() != raw:
+        raise BindReceiptError("published receipt differs from the committed one")
+    return destination
 
 
 def main() -> int:
-    source = find_predicted()
-    out_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    dest = out_dir / "PREDICTED.json"
-    shutil.copyfile(source, dest)
-    os.chmod(dest, 0o644)
-    print(f"copied {source} -> {dest} ({dest.stat().st_size} bytes)")
+    source = receipt_path()
+    try:
+        raw, parsed = load_receipt(source)
+        handle = validate_receipt(parsed)
+        destination = publish_receipt(raw, output_directory())
+    except (BindReceiptError, OSError) as exc:
+        print(f"ferrybell bind receipt failed: {exc}", file=sys.stderr)
+        return 1
+    digest = hashlib.sha256(raw).hexdigest()
+    summary = {
+        "agent": handle,
+        "receipt_bytes": len(raw),
+        "receipt_sha256": digest,
+        "published_to": str(destination),
+    }
+    print(json.dumps(summary, sort_keys=True))
     return 0
 
 
 if __name__ == "__main__":
-    try:
-        raise SystemExit(main())
-    except Exception as exc:  # noqa: BLE001 - report and fail cleanly
-        print(str(exc), file=sys.stderr)
-        raise SystemExit(1)
+    raise SystemExit(main())
